@@ -21,19 +21,27 @@ PORTFOLIO_ID = "5075281354358777856"
 DEFAULT_TRADER = ("熬鹰资本", PORTFOLIO_ID)
 SYMBOLS = {"BTCUSDT", "ETHUSDT"}
 MESSAGE_HEADER = "【熬鹰资本监控 · BTC / ETH】"
-HISTORY_URL = (
-    "https://www.binance.com/bapi/futures/v1/public/future/"
-    "copy-trade/lead-portfolio/order-history"
+PORTFOLIO_API = (
+    "https://www.binance.com/bapi/futures/v1/public/future/copy-trade/lead-portfolio"
 )
+HISTORY_URL = f"{PORTFOLIO_API}/order-history"
+LEADERBOARD_URL = f"{PORTFOLIO_API}/list"
+DISCOVERY_INTERVAL = 15 * 60
+DISCOVERY_SCAN_LIMIT = 30
 PAGE_SIZE = 20
 LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000
 BEIJING = timezone(timedelta(hours=8))
 
 
 class RemoteError(Exception):
-    def __init__(self, message, retry_after=0):
+    def __init__(self, message, retry_after=0, status=None):
         super().__init__(message)
         self.retry_after = retry_after
+        self.status = status
+
+
+class TransportError(RemoteError):
+    pass
 
 
 class RejectRedirects(HTTPRedirectHandler):
@@ -49,9 +57,9 @@ def read_json(request):
         retry = exc.headers.get("Retry-After", "")
         retry_after = int(retry) if retry.isascii() and retry.isdecimal() and len(retry) < 10 else 0
         exc.close()
-        raise RemoteError(f"HTTP {exc.code}", retry_after) from None
+        raise RemoteError(f"HTTP {exc.code}", retry_after, exc.code) from None
     except (URLError, OSError) as exc:
-        raise RemoteError(f"连接失败（{type(exc).__name__}）") from None
+        raise TransportError(f"连接失败（{type(exc).__name__}）") from None
     if len(payload) > 1_048_576:
         raise RemoteError("响应超过大小限制")
     try:
@@ -134,10 +142,7 @@ def fetch_history(portfolio_id=PORTFOLIO_ID):
             "portfolioId": portfolio_id, "startTime": end - LOOKBACK_MS,
             "endTime": end, "pageNumber": page, "pageSize": PAGE_SIZE,
         }
-        request = Request(HISTORY_URL, data=json.dumps(query).encode(), headers={
-            "Content-Type": "application/json", "Accept": "application/json",
-        })
-        batch, count, total = parse_history(read_json(request))
+        batch, count, total = parse_history(post_json(HISTORY_URL, query))
         records.update(batch)
         if total is not None:
             if (page - 1) * PAGE_SIZE + count >= total:
@@ -147,6 +152,67 @@ def fetch_history(portfolio_id=PORTFOLIO_ID):
         elif count < PAGE_SIZE:
             return records
     raise RemoteError("Binance 操作记录超过单次采集分页上限")
+
+
+def post_json(url, query):
+    return read_json(Request(url, data=json.dumps(query).encode(), headers={
+        "Content-Type": "application/json", "Accept": "application/json",
+    }))
+
+
+def leaderboard_candidates():
+    page_size = 10
+    for page in range(1, DISCOVERY_SCAN_LIMIT // page_size + 1):
+        result = post_json(LEADERBOARD_URL, {
+            "pageNumber": page, "pageSize": page_size, "timeRange": "7D",
+            "dataType": "ROI", "sortType": "DESC", "favoriteOnly": False, "hideFull": False,
+            "nickname": "", "portfolioType": "PUBLIC",
+        })
+        data = result.get("data")
+        rows = data.get("list") if isinstance(data, dict) else None
+        if result.get("code") != "000000" or result.get("success") is False or not isinstance(rows, list):
+            raise RemoteError("Binance 未返回有效的公开跟单榜单")
+        for row in rows[:page_size]:
+            if not isinstance(row, dict):
+                raise RemoteError("Binance 跟单榜单记录格式无效")
+            raw_id = row.get("leadPortfolioId") or row.get("portfolioId")
+            portfolio_id = str(raw_id)
+            if not re.fullmatch(r"[0-9]{1,25}", portfolio_id):
+                raise RemoteError("Binance 跟单榜单记录缺少组合 ID")
+            name = row.get("nickname") or row.get("nickName")
+            name = " ".join(name.split())[:50] if isinstance(name, str) else ""
+            yield (name or f"组合 {portfolio_id}", portfolio_id)
+        total = data.get("total")
+        if len(rows) < page_size or (type(total) is int and page * page_size >= total):
+            return
+
+
+def discover_traders(fixed, limit):
+    seen = {portfolio_id for _, portfolio_id in fixed}
+    selected = {}
+    errors = 0
+    for trader in leaderboard_candidates():
+        name, portfolio_id = trader
+        if portfolio_id in seen:
+            continue
+        seen.add(portfolio_id)
+        try:
+            records = fetch_history(portfolio_id)
+        except TransportError:
+            raise
+        except RemoteError as exc:
+            if exc.status in (401, 403, 418, 429) or exc.retry_after:
+                raise
+            errors += 1
+            logging.warning("跳过榜单组合 %s（%s） %s", name, portfolio_id, exc)
+            continue
+        if records:
+            selected[trader] = records
+            if len(selected) == limit:
+                break
+    if not selected and errors:
+        raise RemoteError("未能验证榜单组合的公开操作记录")
+    return selected
 
 
 def open_state(path):
@@ -248,12 +314,30 @@ def retry_delay(interval, failures, error):
     return max(error.retry_after, min(300, interval * 2 ** min(failures, 6)), interval)
 
 
-def monitor(db, send, interval, traders):
+def monitor(db, send, interval, traders, discover_limit=0):
     schedule = dict.fromkeys(traders, (0, 0))
-    next_send = send_failures = 0
+    next_send = send_failures = next_discovery = binance_ready = 0
     while True:
+        if discover_limit and time.monotonic() >= max(next_discovery, binance_ready):
+            delay = DISCOVERY_INTERVAL
+            try:
+                found = discover_traders(traders, discover_limit)
+            except RemoteError as exc:
+                logging.warning("榜单发现失败，保留当前监控组合 %s", exc)
+                delay = max(delay, exc.retry_after)
+                if exc.retry_after or exc.status in (418, 429):
+                    binance_ready = time.monotonic() + max(exc.retry_after, 60)
+            else:
+                schedule = {trader: schedule[trader] for trader in traders}
+                for trader, records in found.items():
+                    count = queue_history(db, records, trader)
+                    schedule[trader] = (time.monotonic() + interval, 0)
+                    logging.info("榜单组合 %s（%s），新增成交 %d 条", *trader, count)
+                logging.info("榜单发现完成，自动监控 %d 个组合", len(found))
+            next_discovery = time.monotonic() + delay
+
         for trader, (next_poll, failures) in schedule.items():
-            if time.monotonic() < next_poll:
+            if time.monotonic() < max(next_poll, binance_ready):
                 continue
             name, portfolio_id = trader
             try:
@@ -261,6 +345,8 @@ def monitor(db, send, interval, traders):
                 count = queue_history(db, records, trader)
             except RemoteError as exc:
                 failures += 1
+                if exc.retry_after or exc.status in (418, 429):
+                    binance_ready = time.monotonic() + max(exc.retry_after, 60)
                 schedule[trader] = (time.monotonic() + retry_delay(interval, failures, exc), failures)
                 logging.warning("%s 采集失败（连续 %d 次） %s", name, failures, exc)
                 if failures == 3:
@@ -288,8 +374,17 @@ def monitor(db, send, interval, traders):
                 send_failures = 0
                 next_send = time.monotonic() + 5
 
-        next_poll = min(due for due, _ in schedule.values())
-        time.sleep(max(0, min(next_poll, next_send) - time.monotonic()))
+        next_binance = min(due for due, _ in schedule.values())
+        if discover_limit:
+            next_binance = min(next_binance, next_discovery)
+        next_wake = min(next_send, max(next_binance, binance_ready))
+        time.sleep(max(0, next_wake - time.monotonic()))
+
+
+def print_recent(name, portfolio_id, records):
+    print(f"{name}（{portfolio_id}）· 近 7 天可见 BTC/ETH 记录 {len(records)} 条（北京时间）")
+    for _, message in sorted(records.values(), reverse=True)[:5]:
+        print(message)
 
 
 def main():
@@ -301,10 +396,14 @@ def main():
     parser.add_argument("--interval", type=int, default=15, help="采集间隔秒数，最少 10")
     parser.add_argument("--trader", action="append", type=parse_trader, metavar="名称=组合ID或链接",
                         help="追加交易员，可重复指定，默认包含熬鹰资本")
+    parser.add_argument("--discover", nargs="?", type=int, const=10, default=0, metavar="数量",
+                        help="从公开 7 日 ROI 榜单自动补充组合，默认 10 个")
     parser.add_argument("--db", type=Path, default=Path(".history.sqlite3"))
     args = parser.parse_args()
     if args.interval < 10:
         parser.error("--interval 至少为 10 秒")
+    if not 0 <= args.discover <= 10:
+        parser.error("--discover 的数量须在 0 到 10 之间")
     traders = [DEFAULT_TRADER, *(args.trader or [])]
     if len({portfolio_id for _, portfolio_id in traders}) != len(traders):
         parser.error("同一个组合 ID 只能配置一次，熬鹰资本已默认加入")
@@ -319,9 +418,17 @@ def main():
                     logging.error("%s %s", name, exc)
                     failed = True
                     continue
-                print(f"{name} · 近 7 天可见 BTC/ETH 记录 {len(records)} 条（北京时间）")
-                for _, message in sorted(records.values(), reverse=True)[:5]:
-                    print(message)
+                print_recent(name, portfolio_id, records)
+            if args.discover:
+                try:
+                    found = discover_traders(traders, args.discover)
+                except RemoteError as exc:
+                    logging.error("榜单发现失败 %s", exc)
+                    failed = True
+                else:
+                    print(f"榜单发现 {len(found)} 个有可见 BTC/ETH 成交的组合。")
+                    for (name, portfolio_id), records in found.items():
+                        print_recent(name, portfolio_id, records)
             return int(failed)
         send = feishu_sender()
         if args.check_feishu_config:
@@ -333,7 +440,7 @@ def main():
             print("飞书已接受测试消息。")
             return 0
         with closing(open_state(args.db)) as db:
-            monitor(db, send, args.interval, traders)
+            monitor(db, send, args.interval, traders, args.discover)
     except (RemoteError, ValueError, sqlite3.Error) as exc:
         logging.error("%s", exc)
         return 1

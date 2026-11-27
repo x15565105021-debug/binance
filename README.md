@@ -2,6 +2,17 @@
 
 监控多个 Binance 合约跟单组合的公开操作记录，默认包含熬鹰资本。只汇总 `BTCUSDT` 和 `ETHUSDT` 新增成交，按交易员推送到飞书，显示方向、成交均价、成交量和北京时间。默认每个组合成功查询后等待 15 秒。
 
+## 从 Binance 跟单广场自动选组合
+
+来源为 [Binance 官方跟单广场](https://www.binance.com/zh-CN/copy-trading) 的公开榜单接口。自动模式按 7 日 ROI 榜单返回顺序检查前 30 个组合，最多补充 10 个近 7 日有可读 BTC/ETH 成交的组合。每 15 分钟刷新候选，固定配置的组合继续监控。接口连通性和响应格式需要用探测模式验证。
+
+```bash
+python3 monitor.py --probe --discover
+python3 monitor.py --discover
+```
+
+可用 `--discover 5` 减少组合数量，也可与 `--trader` 同时使用。榜单昵称和组合 ID 用于标识来源，榜单排名无法证明交易员属于某家机构。
+
 ## 添加监控对象
 
 用 `--trader` 添加一个公开跟单主页链接或组合 ID，可重复指定。名称由你设置，示例中的 ID 需要替换成目标组合的真实 ID。

@@ -113,6 +113,43 @@ class MonitorTests(unittest.TestCase):
             with closing(monitor.open_state(path)) as db:
                 self.assertEqual(monitor.queue_history(db, records), 1)
 
+    def test_discovers_ranked_portfolios_with_visible_btc_eth_records(self):
+        first = [{"leadPortfolioId": str(i), "nickname": f"组合 {i}"} for i in range(1, 11)]
+        second = [{"portfolioId": "11", "nickName": "组合 11"}]
+        responses = [
+            {"code": "000000", "data": {"list": first, "total": 11}},
+            {"code": "000000", "data": {"list": second, "total": 11}},
+        ]
+        calls = []
+        records = {"id": (1, "BTCUSDT")}
+
+        def history(portfolio_id):
+            calls.append(portfolio_id)
+            if portfolio_id == "2":
+                raise monitor.RemoteError("记录不可见")
+            return records if portfolio_id in {"3", "11"} else {}
+
+        with (
+            patch("monitor.post_json", side_effect=responses) as request,
+            patch("monitor.fetch_history", side_effect=history),
+            self.assertLogs(level="WARNING"),
+        ):
+            found = monitor.discover_traders([("固定组合", "1")], 2)
+        self.assertEqual(list(found), [("组合 3", "3"), ("组合 11", "11")])
+        self.assertNotIn("1", calls)
+        self.assertEqual([call.args[1]["pageNumber"] for call in request.call_args_list], [1, 2])
+        self.assertEqual(request.call_args_list[0].args[1]["dataType"], "ROI")
+
+    def test_discovery_propagates_rate_limit(self):
+        with (
+            patch("monitor.leaderboard_candidates", return_value=[("组合 A", "1"), ("组合 B", "2")]),
+            patch("monitor.fetch_history", side_effect=monitor.RemoteError("HTTP 429", 120, 429)) as fetch,
+            self.assertRaises(monitor.RemoteError) as error,
+        ):
+            monitor.discover_traders([], 10)
+        self.assertEqual(error.exception.retry_after, 120)
+        fetch.assert_called_once_with("1")
+
     def test_feishu_message_and_signature(self):
         with (
             patch.dict("os.environ", {
