@@ -5,6 +5,7 @@ import base64
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, DecimalException
+import hashlib
 import hmac
 import json
 import logging
@@ -14,15 +15,15 @@ import re
 import sqlite3
 import time
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 PORTFOLIO_ID = "5075281354358777856"
-POSITIONS_URL = (
+HISTORY_URL = (
     "https://www.binance.com/bapi/futures/v1/public/future/"
-    "copy-trade/lead-portfolio/positions?"
-    + urlencode({"portfolioId": PORTFOLIO_ID})
+    "copy-trade/lead-portfolio/order-history"
 )
+PAGE_SIZE = 20
+LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000
 BEIJING = timezone(timedelta(hours=8))
 
 
@@ -59,105 +60,115 @@ def read_json(request):
     return result
 
 
-def parse_positions(payload):
-    rows = payload.get("data")
+def number(value, label):
+    if isinstance(value, bool) or not isinstance(value, (str, int, Decimal)):
+        raise RemoteError(f"操作记录缺少有效{label}")
+    try:
+        result = Decimal(value)
+    except DecimalException:
+        raise RemoteError(f"操作记录的{label}无法解析") from None
+    if not result.is_finite() or result < 0 or abs(result.adjusted()) > 30:
+        raise RemoteError(f"操作记录的{label}超出范围")
+    return result
+
+
+def parse_history(payload):
+    data = payload.get("data")
     if (
-        payload.get("code") != "000000"
-        or payload.get("success") is False
-        or not isinstance(rows, list)
+        payload.get("code") != "000000" or payload.get("success") is False
+        or not isinstance(data, dict) or not isinstance(data.get("list"), list)
     ):
-        raise RemoteError("Binance 未返回有效公开仓位列表")
-
-    positions = {}
-    seen = set()
-    for row in rows:
+        raise RemoteError("Binance 未返回有效的公开操作记录，可能未公开或接口已变化")
+    total = data.get("total")
+    if total is not None and (type(total) is not int or total < 0):
+        raise RemoteError("Binance 操作记录总数无效")
+    records = {}
+    for row in data["list"]:
         if not isinstance(row, dict):
-            raise RemoteError("仓位记录结构不符合预期")
-        symbol = row.get("symbol")
-        side = row.get("positionSide")
-        raw_amount = row.get("positionAmount", row.get("positionAmt"))
+            raise RemoteError("操作记录结构无效")
+        symbol, side, position = (row.get(name) for name in ("symbol", "side", "positionSide"))
         if (
-            not isinstance(symbol, str)
-            or not re.fullmatch(r"[A-Z0-9_]{1,40}", symbol)
-            or side not in ("BOTH", "LONG", "SHORT")
-            or isinstance(raw_amount, bool)
-            or not isinstance(raw_amount, (str, int, Decimal))
+            not isinstance(symbol, str) or not re.fullmatch(r"[A-Z0-9_]{1,40}", symbol)
+            or side not in ("BUY", "SELL") or position not in ("LONG", "SHORT", "BOTH")
         ):
-            raise RemoteError("仓位记录缺少可识别的交易对、方向或数量")
-        try:
-            amount = Decimal(raw_amount)
-        except DecimalException:
-            raise RemoteError("仓位数量无法解析") from None
-        if not amount.is_finite() or abs(amount.adjusted()) > 30:
-            raise RemoteError("仓位数量超出有效范围")
-        key = (symbol, side)
-        if key in seen:
-            raise RemoteError("仓位列表存在重复记录")
-        seen.add(key)
-        if amount:
-            if side == "LONG":
-                amount = amount.copy_abs()
-            elif side == "SHORT":
-                amount = amount.copy_abs().copy_negate()
-            positions[key] = amount
-    return positions
-
-
-def fetch_positions():
-    return parse_positions(read_json(Request(POSITIONS_URL, headers={"Accept": "application/json"})))
-
-
-def direction(amount):
-    return "多仓" if amount > 0 else "空仓"
-
-
-def changes(before, after, include_resize):
-    for symbol, side in sorted(before.keys() | after.keys()):
-        old = before.get((symbol, side), Decimal(0))
-        new = after.get((symbol, side), Decimal(0))
-        if old == new:
+            raise RemoteError("操作记录缺少有效交易对或方向")
+        qty = number(row.get("executedQty"), "成交量")
+        if not qty:
             continue
-        if not old:
-            action = f"开仓 · {direction(new)}"
-        elif not new:
-            action = f"平仓 · {direction(old)}"
-        elif (old > 0) != (new > 0):
-            action = f"反手 · {direction(old)} → {direction(new)}"
-        elif include_resize:
-            label = "加仓" if new.copy_abs() > old.copy_abs() else "减仓"
-            action = f"{label} · {direction(new)}"
+        price = number(row.get("avgPrice"), "成交均价")
+        raw_time = row.get("orderUpdateTime", row.get("orderTime"))
+        timestamp = number(raw_time, "成交时间")
+        if timestamp != int(timestamp) or not 10**12 <= timestamp < 10**13:
+            raise RemoteError("操作记录时间不是有效的毫秒时间戳")
+        moment = datetime.fromtimestamp(int(timestamp) / 1000, BEIJING)
+        if position != "BOTH":
+            opens = (position == "LONG") == (side == "BUY")
+            action = f"{'开仓/加仓' if opens else '减仓/平仓'} · {'多仓' if position == 'LONG' else '空仓'}"
+        elif row.get("reduceOnly") is True:
+            action = f"减仓/平仓 · {'空仓' if side == 'BUY' else '多仓'}"
         else:
-            continue
-        yield f"【熬鹰资本 · {action}】{symbol}\n数量 {old.copy_abs():f} → {new.copy_abs():f}（仓位快照）"
+            action = "买入成交" if side == "BUY" else "卖出成交"
+
+        order_id = row.get("orderId")
+        key = hashlib.sha256(json.dumps(
+            [str(order_id) if order_id is not None else None, symbol, side, position,
+             int(timestamp), format(qty.normalize(), "f"), format(price.normalize(), "f")],
+        ).encode()).hexdigest()
+        records[key] = (int(timestamp), (
+            f"【熬鹰资本 · {action}】{symbol}\n"
+            f"记录成交量 {qty:f} · 均价 {price:f}\n"
+            f"记录时间 {moment:%Y-%m-%d %H:%M:%S}（北京时间）"
+        ))
+    return records, len(data["list"]), total
+
+
+def fetch_history():
+    end = int(time.time() * 1000)
+    records = {}
+    for page in range(1, 101):
+        query = {
+            "portfolioId": PORTFOLIO_ID, "startTime": end - LOOKBACK_MS,
+            "endTime": end, "pageNumber": page, "pageSize": PAGE_SIZE,
+        }
+        request = Request(HISTORY_URL, data=json.dumps(query).encode(), headers={
+            "Content-Type": "application/json", "Accept": "application/json",
+        })
+        batch, count, total = parse_history(read_json(request))
+        records.update(batch)
+        if total is not None:
+            if (page - 1) * PAGE_SIZE + count >= total:
+                return records
+            if count < PAGE_SIZE:
+                raise RemoteError("Binance 操作记录分页不完整")
+        elif count < PAGE_SIZE:
+            return records
+    raise RemoteError("Binance 操作记录超过单次采集分页上限")
 
 
 def open_state(path):
     db = sqlite3.connect(path)
     db.executescript(
         """
-        CREATE TABLE IF NOT EXISTS snapshot (id INTEGER PRIMARY KEY, positions TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS history_state (id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS seen_orders (key TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY, message TEXT NOT NULL);
         """
     )
     return db
 
 
-def queue_snapshot(db, positions, include_resize):
+def queue_history(db, records):
+    count = 0
     with db:
         db.execute("BEGIN IMMEDIATE")
-        record = db.execute("SELECT positions FROM snapshot WHERE id = 1").fetchone()
-        messages = []
-        if record:
-            before = {(symbol, side): Decimal(amount) for symbol, side, amount in json.loads(record[0])}
-            messages = list(changes(before, positions, include_resize))
-        timestamp = datetime.now(BEIJING).strftime("%Y-%m-%d %H:%M:%S")
-        db.executemany(
-            "INSERT INTO outbox(message) VALUES (?)",
-            ((f"{msg}\n检测时间 {timestamp}（北京时间）",) for msg in messages),
-        )
-        encoded = json.dumps([(symbol, side, str(amount)) for (symbol, side), amount in positions.items()])
-        db.execute("INSERT OR REPLACE INTO snapshot VALUES (1, ?)", (encoded,))
-    return len(messages)
+        initialized = db.execute("SELECT 1 FROM history_state WHERE id = 1").fetchone()
+        for key, (_, message) in sorted(records.items(), key=lambda item: item[1][0]):
+            result = db.execute("INSERT OR IGNORE INTO seen_orders VALUES (?)", (key,))
+            if initialized and result.rowcount:
+                db.execute("INSERT INTO outbox(message) VALUES (?)", (message,))
+                count += 1
+        db.execute("INSERT OR IGNORE INTO history_state VALUES (1)")
+    return count
 
 
 def feishu_sender():
@@ -204,14 +215,14 @@ def retry_delay(interval, failures, error):
     return max(error.retry_after, min(300, interval * 2 ** min(failures, 6)), interval)
 
 
-def monitor(db, send, interval, include_resize):
+def monitor(db, send, interval):
     next_poll = next_send = 0
     poll_failures = send_failures = 0
     while True:
         if time.monotonic() >= next_poll:
             try:
-                positions = fetch_positions()
-                count = queue_snapshot(db, positions, include_resize)
+                records = fetch_history()
+                count = queue_history(db, records)
             except RemoteError as exc:
                 poll_failures += 1
                 next_poll = time.monotonic() + retry_delay(interval, poll_failures, exc)
@@ -219,17 +230,17 @@ def monitor(db, send, interval, include_resize):
                 if poll_failures == 3:
                     with db:
                         db.execute("INSERT INTO outbox(message) VALUES (?)", (
-                            "【熬鹰资本 · 监控异常】连续三次无法读取 Binance 仓位，程序将继续重试。",
+                            "【熬鹰资本 · 监控异常】连续三次无法读取 Binance 操作记录，程序将继续重试。",
                         ))
             else:
                 if poll_failures >= 3:
                     with db:
                         db.execute("INSERT INTO outbox(message) VALUES (?)", (
-                            "【熬鹰资本 · 监控恢复】已重新读取 Binance 仓位。",
+                            "【熬鹰资本 · 监控恢复】已重新读取 Binance 操作记录。",
                         ))
                 poll_failures = 0
                 next_poll = time.monotonic() + interval
-                logging.info("快照有效，非零仓位 %d，更新提醒 %d", len(positions), count)
+                logging.info("操作记录 %d 条，新增提醒 %d", len(records), count)
 
         if time.monotonic() >= next_send:
             try:
@@ -252,15 +263,14 @@ def main():
     modes.add_argument("--check-feishu-config", action="store_true", help="只在本地检查飞书配置")
     modes.add_argument("--test-feishu", action="store_true", help="向配置的群发送一条测试消息")
     parser.add_argument("--interval", type=int, default=15, help="采集间隔秒数，最少 10")
-    parser.add_argument("--include-resize", action="store_true", help="同时提醒加仓和减仓")
-    parser.add_argument("--db", type=Path, default=Path(".monitor.sqlite3"))
+    parser.add_argument("--db", type=Path, default=Path(".history.sqlite3"))
     args = parser.parse_args()
     if args.interval < 10:
         parser.error("--interval 至少为 10 秒")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         if args.probe:
-            print(f"Binance 返回有效仓位列表，非零记录 {len(fetch_positions())} 条。")
+            print(f"Binance 返回有效操作记录，近 7 天可见成交记录 {len(fetch_history())} 条。")
             return 0
         send = feishu_sender()
         if args.check_feishu_config:
@@ -272,7 +282,7 @@ def main():
             print("飞书已接受测试消息。")
             return 0
         with closing(open_state(args.db)) as db:
-            monitor(db, send, args.interval, args.include_resize)
+            monitor(db, send, args.interval)
     except (RemoteError, ValueError, sqlite3.Error) as exc:
         logging.error("%s", exc)
         return 1

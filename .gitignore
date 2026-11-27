@@ -1,3 +1,5 @@
 __pycache__/
 .monitor.sqlite3*
 .env
+
+.history.sqlite3*

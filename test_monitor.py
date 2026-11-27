@@ -1,5 +1,4 @@
 from contextlib import closing
-from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
@@ -10,53 +9,72 @@ import monitor
 
 
 def payload(*rows):
-    return {"code": "000000", "success": True, "data": list(rows)}
+    return {"code": "000000", "success": True, "data": {"list": list(rows)}}
 
 
-def row(amount, side="BOTH"):
-    return {"symbol": "BTCUSDT", "positionSide": side, "positionAmount": amount}
+def row(order_id, side="BUY", position="BOTH", **fields):
+    return {
+        "orderId": order_id, "symbol": "BTCUSDT", "side": side, "positionSide": position,
+        "executedQty": "0.01", "avgPrice": "95000", "orderUpdateTime": 1795741200000 + order_id,
+        **fields,
+    }
 
 
 class MonitorTests(unittest.TestCase):
-    def test_open_flip_close_and_restart(self):
+    def test_history_baseline_order_and_retry_after_restart(self):
         with TemporaryDirectory() as directory:
             path = Path(directory) / "state.sqlite3"
             with closing(monitor.open_state(path)) as db:
-                self.assertEqual(monitor.queue_snapshot(db, {}, False), 0)
-                for snapshot in (payload(row("0.10")), payload(row("-0.15")), payload()):
-                    self.assertEqual(monitor.queue_snapshot(db, monitor.parse_positions(snapshot), False), 1)
+                records, _, _ = monitor.parse_history(payload(row(1)))
+                self.assertEqual(monitor.queue_history(db, records), 0)
+                updated, _, _ = monitor.parse_history(payload(
+                    row(3, "SELL", "LONG"), row(1), row(2, "BUY", "LONG"),
+                ))
+                self.assertEqual(monitor.queue_history(db, updated), 2)
+
+                def fail(_):
+                    raise monitor.RemoteError("network")
+
                 with self.assertRaises(monitor.RemoteError):
-                    monitor.drain_outbox(db, lambda _: self.fail_remote())
+                    monitor.drain_outbox(db, fail)
             with closing(monitor.open_state(path)) as db:
-                self.assertEqual(monitor.queue_snapshot(db, {}, False), 0)
+                self.assertEqual(monitor.queue_history(db, updated), 0)
                 sent = []
                 monitor.drain_outbox(db, sent.append)
-                self.assertEqual(len(sent), 3)
-                for word, message in zip(("开仓", "反手", "平仓"), sent):
-                    self.assertIn(word, message)
-                    self.assertIn("北京时间", message)
+                self.assertEqual(len(sent), 2)
+                self.assertIn("开仓/加仓 · 多仓", sent[0])
+                self.assertIn("减仓/平仓 · 多仓", sent[1])
+                self.assertIn("北京时间", sent[1])
                 monitor.drain_outbox(db, sent.append)
-                self.assertEqual(len(sent), 3)
+                self.assertEqual(len(sent), 2)
 
-    @staticmethod
-    def fail_remote():
-        raise monitor.RemoteError("network")
-
-    def test_rejected_snapshots_and_hedge_mode(self):
+    def test_hidden_or_malformed_history_is_rejected(self):
         for invalid in (
             {"code": "000000", "data": None},
-            {"code": "000000", "success": False, "data": []},
-            payload(row("NaN")),
-            payload(row("0"), row("1")),
-            payload({"symbol": "BTCUSDT", "positionSide": "SHORT"}),
+            {"code": "000000", "success": False, "data": {"list": []}},
+            payload(row(1, executedQty="NaN")),
         ):
             with self.assertRaises(monitor.RemoteError):
-                monitor.parse_positions(invalid)
-        current = monitor.parse_positions(payload(row("2", "LONG"), row("3", "SHORT")))
-        self.assertEqual(current[("BTCUSDT", "SHORT")], Decimal("-3"))
-        after = monitor.parse_positions(payload(row("1", "LONG"), row("4", "SHORT")))
-        self.assertEqual(list(monitor.changes(current, after, False)), [])
-        self.assertEqual(len(list(monitor.changes(current, after, True))), 2)
+                monitor.parse_history(invalid)
+
+    def test_single_side_does_not_infer_position_and_skips_untouched_orders(self):
+        records, _, _ = monitor.parse_history(payload(
+            row(1), row(2, "BUY", reduceOnly=True), row(3, executedQty="0"),
+        ))
+        messages = [message for _, message in records.values()]
+        self.assertEqual(len(messages), 2)
+        self.assertIn("买入成交", messages[0])
+        self.assertIn("减仓/平仓 · 空仓", messages[1])
+
+    def test_fetches_multiple_pages(self):
+        first = payload(*(row(i) for i in range(1, 21)))
+        second = payload(row(21))
+        with patch("monitor.read_json", side_effect=[first, second]) as read:
+            self.assertEqual(len(monitor.fetch_history()), 21)
+        queries = [json.loads(call.args[0].data) for call in read.call_args_list]
+        self.assertEqual([query["pageNumber"] for query in queries], [1, 2])
+        self.assertEqual(queries[0]["portfolioId"], monitor.PORTFOLIO_ID)
+        self.assertEqual(queries[0]["endTime"], queries[1]["endTime"])
 
     def test_feishu_message_and_signature(self):
         with (
