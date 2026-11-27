@@ -41,12 +41,13 @@ class MonitorTests(unittest.TestCase):
                 self.assertEqual(monitor.queue_history(db, updated), 0)
                 sent = []
                 monitor.drain_outbox(db, sent.append)
-                self.assertEqual(len(sent), 2)
-                self.assertIn("开仓/加仓 · 多仓", sent[0])
-                self.assertIn("减仓/平仓 · 多仓", sent[1])
-                self.assertIn("北京时间", sent[1])
+                self.assertEqual(len(sent), 1)
+                self.assertIn("开多/加多", sent[0])
+                self.assertIn("减多/平多", sent[0])
+                self.assertLess(sent[0].index("开多/加多"), sent[0].index("减多/平多"))
+                self.assertIn("北京时间", sent[0])
                 monitor.drain_outbox(db, sent.append)
-                self.assertEqual(len(sent), 2)
+                self.assertEqual(len(sent), 1)
 
     def test_hidden_or_malformed_history_is_rejected(self):
         for invalid in (
@@ -64,7 +65,7 @@ class MonitorTests(unittest.TestCase):
         messages = [message for _, message in records.values()]
         self.assertEqual(len(messages), 2)
         self.assertIn("买入成交", messages[0])
-        self.assertIn("减仓/平仓 · 空仓", messages[1])
+        self.assertIn("减空/平空", messages[1])
 
     def test_fetches_multiple_pages(self):
         first = payload(*(row(i) for i in range(1, 21)))
@@ -75,6 +76,42 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual([query["pageNumber"] for query in queries], [1, 2])
         self.assertEqual(queries[0]["portfolioId"], monitor.PORTFOLIO_ID)
         self.assertEqual(queries[0]["endTime"], queries[1]["endTime"])
+
+    def test_multiple_portfolios_scope_deduplication_and_filter_symbols(self):
+        trader = monitor.parse_trader(
+            "机构A=https://www.binance.com/zh-CN/copy-trading/lead-details/123?timeRange=7D",
+        )
+        baseline, _, _ = monitor.parse_history(payload(row(1)))
+        updated, _, _ = monitor.parse_history(payload(
+            row(1), row(2, "SELL", "SHORT", symbol="ETHUSDT", avgPrice="3500"),
+            {"symbol": "SOLUSDT"},
+        ))
+        self.assertEqual(trader, ("机构A", "123"))
+        self.assertEqual(len(updated), 2)
+        with closing(monitor.open_state(":memory:")) as db:
+            self.assertEqual(monitor.queue_history(db, baseline), 0)
+            self.assertEqual(monitor.queue_history(db, baseline, trader), 0)
+            self.assertEqual(monitor.queue_history(db, updated), 1)
+            self.assertEqual(monitor.queue_history(db, updated, trader), 1)
+            sent = []
+            monitor.drain_outbox(db, sent.append)
+            self.assertEqual(len(sent), 2)
+            self.assertIn("机构A", sent[1])
+            self.assertIn("ETHUSDT · 开空/加空 · 均价 3500", sent[1])
+            self.assertNotIn("SOLUSDT", sent[1])
+
+    def test_retains_original_baseline_on_upgrade(self):
+        import sqlite3
+        records, _, _ = monitor.parse_history(payload(row(1)))
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "old.sqlite3"
+            with closing(sqlite3.connect(path)) as old, old:
+                old.executescript(
+                    "CREATE TABLE history_state (id INTEGER PRIMARY KEY);"
+                    "INSERT INTO history_state VALUES (1);"
+                )
+            with closing(monitor.open_state(path)) as db:
+                self.assertEqual(monitor.queue_history(db, records), 1)
 
     def test_feishu_message_and_signature(self):
         with (

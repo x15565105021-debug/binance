@@ -1,4 +1,4 @@
-"""Watch a public Binance lead portfolio and notify a Feishu group."""
+"""Watch public Binance lead portfolios and notify a Feishu group."""
 
 import argparse
 import base64
@@ -18,6 +18,9 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 PORTFOLIO_ID = "5075281354358777856"
+DEFAULT_TRADER = ("熬鹰资本", PORTFOLIO_ID)
+SYMBOLS = {"BTCUSDT", "ETHUSDT"}
+MESSAGE_HEADER = "【熬鹰资本监控 · BTC / ETH】"
 HISTORY_URL = (
     "https://www.binance.com/bapi/futures/v1/public/future/"
     "copy-trade/lead-portfolio/order-history"
@@ -87,11 +90,12 @@ def parse_history(payload):
         if not isinstance(row, dict):
             raise RemoteError("操作记录结构无效")
         symbol, side, position = (row.get(name) for name in ("symbol", "side", "positionSide"))
-        if (
-            not isinstance(symbol, str) or not re.fullmatch(r"[A-Z0-9_]{1,40}", symbol)
-            or side not in ("BUY", "SELL") or position not in ("LONG", "SHORT", "BOTH")
-        ):
-            raise RemoteError("操作记录缺少有效交易对或方向")
+        if not isinstance(symbol, str) or not re.fullmatch(r"[A-Z0-9_]{1,40}", symbol):
+            raise RemoteError("操作记录缺少有效交易对")
+        if symbol not in SYMBOLS:
+            continue
+        if side not in ("BUY", "SELL") or position not in ("LONG", "SHORT", "BOTH"):
+            raise RemoteError("操作记录缺少有效方向")
         qty = number(row.get("executedQty"), "成交量")
         if not qty:
             continue
@@ -103,9 +107,10 @@ def parse_history(payload):
         moment = datetime.fromtimestamp(int(timestamp) / 1000, BEIJING)
         if position != "BOTH":
             opens = (position == "LONG") == (side == "BUY")
-            action = f"{'开仓/加仓' if opens else '减仓/平仓'} · {'多仓' if position == 'LONG' else '空仓'}"
+            direction = "多" if position == "LONG" else "空"
+            action = f"开{direction}/加{direction}" if opens else f"减{direction}/平{direction}"
         elif row.get("reduceOnly") is True:
-            action = f"减仓/平仓 · {'空仓' if side == 'BUY' else '多仓'}"
+            action = "减空/平空" if side == "BUY" else "减多/平多"
         else:
             action = "买入成交" if side == "BUY" else "卖出成交"
 
@@ -115,19 +120,18 @@ def parse_history(payload):
              int(timestamp), format(qty.normalize(), "f"), format(price.normalize(), "f")],
         ).encode()).hexdigest()
         records[key] = (int(timestamp), (
-            f"【熬鹰资本 · {action}】{symbol}\n"
-            f"记录成交量 {qty:f} · 均价 {price:f}\n"
-            f"记录时间 {moment:%Y-%m-%d %H:%M:%S}（北京时间）"
+            f"{symbol} · {action} · 均价 {price:f} · 成交量 {qty:f}"
+            f" · {moment:%m-%d %H:%M:%S}"
         ))
     return records, len(data["list"]), total
 
 
-def fetch_history():
+def fetch_history(portfolio_id=PORTFOLIO_ID):
     end = int(time.time() * 1000)
     records = {}
     for page in range(1, 101):
         query = {
-            "portfolioId": PORTFOLIO_ID, "startTime": end - LOOKBACK_MS,
+            "portfolioId": portfolio_id, "startTime": end - LOOKBACK_MS,
             "endTime": end, "pageNumber": page, "pageSize": PAGE_SIZE,
         }
         request = Request(HISTORY_URL, data=json.dumps(query).encode(), headers={
@@ -150,25 +154,54 @@ def open_state(path):
     db.executescript(
         """
         CREATE TABLE IF NOT EXISTS history_state (id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS initialized_portfolios (portfolio_id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS seen_orders (key TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY, message TEXT NOT NULL);
         """
     )
+    with db:
+        db.execute(
+            "INSERT OR IGNORE INTO initialized_portfolios SELECT ? FROM history_state WHERE id = 1",
+            (PORTFOLIO_ID,),
+        )
     return db
 
 
-def queue_history(db, records):
-    count = 0
+def queue_history(db, records, trader=DEFAULT_TRADER):
+    name, portfolio_id = trader
+    new = []
     with db:
         db.execute("BEGIN IMMEDIATE")
-        initialized = db.execute("SELECT 1 FROM history_state WHERE id = 1").fetchone()
+        initialized = db.execute(
+            "SELECT 1 FROM initialized_portfolios WHERE portfolio_id = ?", (portfolio_id,),
+        ).fetchone()
         for key, (_, message) in sorted(records.items(), key=lambda item: item[1][0]):
+            # Preserve identifiers from the single-portfolio database.
+            if portfolio_id != PORTFOLIO_ID:
+                key = f"{portfolio_id}:{key}"
             result = db.execute("INSERT OR IGNORE INTO seen_orders VALUES (?)", (key,))
             if initialized and result.rowcount:
-                db.execute("INSERT INTO outbox(message) VALUES (?)", (message,))
-                count += 1
-        db.execute("INSERT OR IGNORE INTO history_state VALUES (1)")
-    return count
+                new.append(message)
+        for index in range(0, len(new), 15):
+            batch = new[index:index + 15]
+            summary = f"{MESSAGE_HEADER}\n{name} · 新增成交（北京时间）\n" + "\n".join(batch)
+            db.execute("INSERT INTO outbox(message) VALUES (?)", (summary,))
+        db.execute("INSERT OR IGNORE INTO initialized_portfolios VALUES (?)", (portfolio_id,))
+    return len(new)
+
+
+def parse_trader(value):
+    name, separator, target = value.partition("=")
+    name, target = name.strip(), target.strip()
+    if not separator or not re.fullmatch(r"[^\x00-\x1f\x7f]{1,50}", name):
+        raise argparse.ArgumentTypeError("请使用 名称=组合ID 或 名称=Binance跟单链接")
+    match = re.fullmatch(
+        r"(?:https://www\.binance\.com/(?:[a-zA-Z-]+/)?copy-trading/lead-details/)?"
+        r"([0-9]{1,25})(?:[?#][^\s]*)?", target,
+    )
+    if not match:
+        raise argparse.ArgumentTypeError("组合 ID 或 Binance 公开跟单链接无效")
+    return name, match.group(1)
 
 
 def feishu_sender():
@@ -215,32 +248,34 @@ def retry_delay(interval, failures, error):
     return max(error.retry_after, min(300, interval * 2 ** min(failures, 6)), interval)
 
 
-def monitor(db, send, interval):
-    next_poll = next_send = 0
-    poll_failures = send_failures = 0
+def monitor(db, send, interval, traders):
+    schedule = dict.fromkeys(traders, (0, 0))
+    next_send = send_failures = 0
     while True:
-        if time.monotonic() >= next_poll:
+        for trader, (next_poll, failures) in schedule.items():
+            if time.monotonic() < next_poll:
+                continue
+            name, portfolio_id = trader
             try:
-                records = fetch_history()
-                count = queue_history(db, records)
+                records = fetch_history(portfolio_id)
+                count = queue_history(db, records, trader)
             except RemoteError as exc:
-                poll_failures += 1
-                next_poll = time.monotonic() + retry_delay(interval, poll_failures, exc)
-                logging.warning("Binance 采集失败（连续 %d 次） %s", poll_failures, exc)
-                if poll_failures == 3:
+                failures += 1
+                schedule[trader] = (time.monotonic() + retry_delay(interval, failures, exc), failures)
+                logging.warning("%s 采集失败（连续 %d 次） %s", name, failures, exc)
+                if failures == 3:
                     with db:
                         db.execute("INSERT INTO outbox(message) VALUES (?)", (
-                            "【熬鹰资本 · 监控异常】连续三次无法读取 Binance 操作记录，程序将继续重试。",
+                            f"{MESSAGE_HEADER}\n{name} · 连续三次无法读取操作记录，将继续重试。",
                         ))
             else:
-                if poll_failures >= 3:
+                if failures >= 3:
                     with db:
                         db.execute("INSERT INTO outbox(message) VALUES (?)", (
-                            "【熬鹰资本 · 监控恢复】已重新读取 Binance 操作记录。",
+                            f"{MESSAGE_HEADER}\n{name} · 操作记录采集已恢复。",
                         ))
-                poll_failures = 0
-                next_poll = time.monotonic() + interval
-                logging.info("操作记录 %d 条，新增提醒 %d", len(records), count)
+                schedule[trader] = (time.monotonic() + interval, 0)
+                logging.info("%s 操作记录 %d 条，新增成交 %d 条", name, len(records), count)
 
         if time.monotonic() >= next_send:
             try:
@@ -253,6 +288,7 @@ def monitor(db, send, interval):
                 send_failures = 0
                 next_send = time.monotonic() + 5
 
+        next_poll = min(due for due, _ in schedule.values())
         time.sleep(max(0, min(next_poll, next_send) - time.monotonic()))
 
 
@@ -263,15 +299,30 @@ def main():
     modes.add_argument("--check-feishu-config", action="store_true", help="只在本地检查飞书配置")
     modes.add_argument("--test-feishu", action="store_true", help="向配置的群发送一条测试消息")
     parser.add_argument("--interval", type=int, default=15, help="采集间隔秒数，最少 10")
+    parser.add_argument("--trader", action="append", type=parse_trader, metavar="名称=组合ID或链接",
+                        help="追加交易员，可重复指定，默认包含熬鹰资本")
     parser.add_argument("--db", type=Path, default=Path(".history.sqlite3"))
     args = parser.parse_args()
     if args.interval < 10:
         parser.error("--interval 至少为 10 秒")
+    traders = [DEFAULT_TRADER, *(args.trader or [])]
+    if len({portfolio_id for _, portfolio_id in traders}) != len(traders):
+        parser.error("同一个组合 ID 只能配置一次，熬鹰资本已默认加入")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
         if args.probe:
-            print(f"Binance 返回有效操作记录，近 7 天可见成交记录 {len(fetch_history())} 条。")
-            return 0
+            failed = False
+            for name, portfolio_id in traders:
+                try:
+                    records = fetch_history(portfolio_id)
+                except RemoteError as exc:
+                    logging.error("%s %s", name, exc)
+                    failed = True
+                    continue
+                print(f"{name} · 近 7 天可见 BTC/ETH 记录 {len(records)} 条（北京时间）")
+                for _, message in sorted(records.values(), reverse=True)[:5]:
+                    print(message)
+            return int(failed)
         send = feishu_sender()
         if args.check_feishu_config:
             signing = "已启用" if os.environ.get("FEISHU_WEBHOOK_SECRET", "").strip() else "未启用"
@@ -282,7 +333,7 @@ def main():
             print("飞书已接受测试消息。")
             return 0
         with closing(open_state(args.db)) as db:
-            monitor(db, send, args.interval)
+            monitor(db, send, args.interval, traders)
     except (RemoteError, ValueError, sqlite3.Error) as exc:
         logging.error("%s", exc)
         return 1
