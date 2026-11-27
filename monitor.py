@@ -27,7 +27,10 @@ PORTFOLIO_API = (
 HISTORY_URL = f"{PORTFOLIO_API}/order-history"
 LEADERBOARD_URL = f"{PORTFOLIO_API}/list"
 DISCOVERY_INTERVAL = 15 * 60
-DISCOVERY_SCAN_LIMIT = 30
+DISCOVERY_SCAN_LIMIT = 100
+DEFAULT_DISCOVERY_COUNT = 25
+MAX_DISCOVERY_COUNT = 50
+MAX_SCAN_LIMIT = 200
 PAGE_SIZE = 20
 LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000
 BEIJING = timezone(timedelta(hours=8))
@@ -160,9 +163,10 @@ def post_json(url, query):
     }))
 
 
-def leaderboard_candidates():
+def leaderboard_candidates(scan_limit=DISCOVERY_SCAN_LIMIT):
     page_size = 10
-    for page in range(1, DISCOVERY_SCAN_LIMIT // page_size + 1):
+    for offset in range(0, scan_limit, page_size):
+        page = offset // page_size + 1
         result = post_json(LEADERBOARD_URL, {
             "pageNumber": page, "pageSize": page_size, "timeRange": "7D",
             "dataType": "ROI", "sortType": "DESC", "favoriteOnly": False, "hideFull": False,
@@ -172,7 +176,7 @@ def leaderboard_candidates():
         rows = data.get("list") if isinstance(data, dict) else None
         if result.get("code") != "000000" or result.get("success") is False or not isinstance(rows, list):
             raise RemoteError("Binance 未返回有效的公开跟单榜单")
-        for row in rows[:page_size]:
+        for row in rows[:min(page_size, scan_limit - offset)]:
             if not isinstance(row, dict):
                 raise RemoteError("Binance 跟单榜单记录格式无效")
             raw_id = row.get("leadPortfolioId") or row.get("portfolioId")
@@ -187,11 +191,11 @@ def leaderboard_candidates():
             return
 
 
-def discover_traders(fixed, limit):
+def discover_traders(fixed, limit, scan_limit=DISCOVERY_SCAN_LIMIT):
     seen = {portfolio_id for _, portfolio_id in fixed}
     selected = {}
     errors = 0
-    for trader in leaderboard_candidates():
+    for trader in leaderboard_candidates(scan_limit):
         name, portfolio_id = trader
         if portfolio_id in seen:
             continue
@@ -314,14 +318,14 @@ def retry_delay(interval, failures, error):
     return max(error.retry_after, min(300, interval * 2 ** min(failures, 6)), interval)
 
 
-def monitor(db, send, interval, traders, discover_limit=0):
+def monitor(db, send, interval, traders, discover_limit=0, scan_limit=DISCOVERY_SCAN_LIMIT):
     schedule = dict.fromkeys(traders, (0, 0))
     next_send = send_failures = next_discovery = binance_ready = 0
     while True:
         if discover_limit and time.monotonic() >= max(next_discovery, binance_ready):
             delay = DISCOVERY_INTERVAL
             try:
-                found = discover_traders(traders, discover_limit)
+                found = discover_traders(traders, discover_limit, scan_limit)
             except RemoteError as exc:
                 logging.warning("榜单发现失败，保留当前监控组合 %s", exc)
                 delay = max(delay, exc.retry_after)
@@ -393,17 +397,25 @@ def main():
     modes.add_argument("--probe", action="store_true", help="只检查一次 Binance 数据")
     modes.add_argument("--check-feishu-config", action="store_true", help="只在本地检查飞书配置")
     modes.add_argument("--test-feishu", action="store_true", help="向配置的群发送一条测试消息")
-    parser.add_argument("--interval", type=int, default=15, help="采集间隔秒数，最少 10")
+    parser.add_argument("--interval", type=int, help="采集间隔秒数，最少 10，自动模式默认 60，手动模式默认 15")
     parser.add_argument("--trader", action="append", type=parse_trader, metavar="名称=组合ID或链接",
                         help="追加交易员，可重复指定，默认包含熬鹰资本")
-    parser.add_argument("--discover", nargs="?", type=int, const=10, default=0, metavar="数量",
-                        help="从公开 7 日 ROI 榜单自动补充组合，默认 10 个")
+    parser.add_argument("--discover", nargs="?", type=int, const=DEFAULT_DISCOVERY_COUNT,
+                        default=0, metavar="数量",
+                        help=f"从公开 7 日 ROI 榜单自动补充组合，默认 {DEFAULT_DISCOVERY_COUNT} 个")
+    parser.add_argument("--scan-limit", type=int, default=DISCOVERY_SCAN_LIMIT, metavar="名次",
+                        help=f"自动发现扫描的榜单名次上限，默认 {DISCOVERY_SCAN_LIMIT}")
     parser.add_argument("--db", type=Path, default=Path(".history.sqlite3"))
     args = parser.parse_args()
-    if args.interval < 10:
+    interval = args.interval if args.interval is not None else (60 if args.discover else 15)
+    if interval < 10:
         parser.error("--interval 至少为 10 秒")
-    if not 0 <= args.discover <= 10:
-        parser.error("--discover 的数量须在 0 到 10 之间")
+    if not 0 <= args.discover <= MAX_DISCOVERY_COUNT:
+        parser.error(f"--discover 的数量须在 0 到 {MAX_DISCOVERY_COUNT} 之间")
+    if not 1 <= args.scan_limit <= MAX_SCAN_LIMIT:
+        parser.error(f"--scan-limit 须在 1 到 {MAX_SCAN_LIMIT} 之间")
+    if args.discover > args.scan_limit:
+        parser.error("--discover 的数量不能大于 --scan-limit")
     traders = [DEFAULT_TRADER, *(args.trader or [])]
     if len({portfolio_id for _, portfolio_id in traders}) != len(traders):
         parser.error("同一个组合 ID 只能配置一次，熬鹰资本已默认加入")
@@ -421,7 +433,7 @@ def main():
                 print_recent(name, portfolio_id, records)
             if args.discover:
                 try:
-                    found = discover_traders(traders, args.discover)
+                    found = discover_traders(traders, args.discover, args.scan_limit)
                 except RemoteError as exc:
                     logging.error("榜单发现失败 %s", exc)
                     failed = True
@@ -440,7 +452,7 @@ def main():
             print("飞书已接受测试消息。")
             return 0
         with closing(open_state(args.db)) as db:
-            monitor(db, send, args.interval, traders, args.discover)
+            monitor(db, send, interval, traders, args.discover, args.scan_limit)
     except (RemoteError, ValueError, sqlite3.Error) as exc:
         logging.error("%s", exc)
         return 1

@@ -140,6 +140,18 @@ class MonitorTests(unittest.TestCase):
         self.assertEqual([call.args[1]["pageNumber"] for call in request.call_args_list], [1, 2])
         self.assertEqual(request.call_args_list[0].args[1]["dataType"], "ROI")
 
+    def test_leaderboard_scan_limit_includes_partial_page(self):
+        def ranked_page(url, query):
+            start = (query["pageNumber"] - 1) * query["pageSize"]
+            rows = [{"leadPortfolioId": i} for i in range(start + 1, start + 11)]
+            return {"code": "000000", "data": {"list": rows}}
+
+        with patch("monitor.post_json", side_effect=ranked_page) as request:
+            candidates = list(monitor.leaderboard_candidates(107))
+        self.assertEqual(len(candidates), 107)
+        self.assertEqual(candidates[-1][1], "107")
+        self.assertEqual(request.call_count, 11)
+
     def test_discovery_propagates_rate_limit(self):
         with (
             patch("monitor.leaderboard_candidates", return_value=[("组合 A", "1"), ("组合 B", "2")]),
